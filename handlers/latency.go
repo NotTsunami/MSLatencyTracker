@@ -1,16 +1,19 @@
-// Package handlers contains the Gin HTTP handler functions for the API.
+// Package handlers contains the HTTP handlers for the API.
 package handlers
 
 import (
+	"encoding/json"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
 
-	"github.com/gin-gonic/gin"
-
 	"mslatencytracker/config"
 	"mslatencytracker/store"
 )
+
+// obj is shorthand for an ad-hoc JSON object.
+type obj = map[string]any
 
 // Handler holds the dependencies the route functions need.
 type Handler struct {
@@ -22,133 +25,133 @@ func New(s *store.Store) *Handler {
 	return &Handler{store: s}
 }
 
-// Register attaches all routes to a router group (e.g. the "/api/v1" group).
-func (h *Handler) Register(rg *gin.RouterGroup) {
-	rg.GET("/worlds", h.listWorlds)
-	rg.GET("/:world/latency", h.worldLatency)
-	rg.GET("/:world/:channel/latency", h.channelLatency)
-	rg.GET("/:world/:channel/latency/average", h.channelAverage)
-	rg.GET("/:world/:channel/latency/history", h.channelHistory)
+// Register attaches all routes to mux under the given prefix (e.g. "/api/v1").
+func (h *Handler) Register(mux *http.ServeMux, prefix string) {
+	mux.HandleFunc("GET "+prefix+"/worlds", h.listWorlds)
+	mux.HandleFunc("GET "+prefix+"/{world}/latency", h.worldLatency)
+	mux.HandleFunc("GET "+prefix+"/{world}/{channel}/latency", h.channelLatency)
+	mux.HandleFunc("GET "+prefix+"/{world}/{channel}/latency/average", h.channelAverage)
+	mux.HandleFunc("GET "+prefix+"/{world}/{channel}/latency/history", h.channelHistory)
+}
+
+// WriteJSON writes v as a JSON response with the given status code.
+func WriteJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(v); err != nil {
+		log.Printf("Failed to write response: %v", err)
+	}
 }
 
 // listWorlds → GET /api/v1/worlds
-func (h *Handler) listWorlds(c *gin.Context) {
+func (h *Handler) listWorlds(w http.ResponseWriter, r *http.Request) {
 	type worldInfo struct {
 		Name         string `json:"name"`
 		ChannelCount int    `json:"channelCount"`
 	}
 
-	worlds := []worldInfo{}
-	for _, w := range config.WorldOrder {
-		worlds = append(worlds, worldInfo{
-			Name:         string(w),
-			ChannelCount: config.ChannelCount(w),
-		})
+	worlds := make([]worldInfo, 0, len(config.WorldOrder))
+	for _, world := range config.WorldOrder {
+		worlds = append(worlds, worldInfo{Name: string(world), ChannelCount: config.ChannelCount(world)})
 	}
-
-	c.JSON(http.StatusOK, worlds)
+	WriteJSON(w, http.StatusOK, worlds)
 }
 
-// worldLatency → GET /api/v1/:world/latency
-func (h *Handler) worldLatency(c *gin.Context) {
-	w, ok := config.TryGetWorld(c.Param("world"))
+// worldLatency → GET /api/v1/{world}/latency
+func (h *Handler) worldLatency(w http.ResponseWriter, r *http.Request) {
+	world, ok := parseWorld(w, r)
 	if !ok {
-		c.JSON(http.StatusNotFound, gin.H{"error": "World not found"})
 		return
 	}
 
-	channels := h.store.GetAllLatest(w)
-	c.JSON(http.StatusOK, gin.H{"world": w, "channels": channels})
+	WriteJSON(w, http.StatusOK, obj{"world": world, "channels": h.store.GetAllLatest(world)})
 }
 
-// channelLatency → GET /api/v1/:world/:channel/latency
-func (h *Handler) channelLatency(c *gin.Context) {
-	w, ok := config.TryGetWorld(c.Param("world"))
+// channelLatency → GET /api/v1/{world}/{channel}/latency
+func (h *Handler) channelLatency(w http.ResponseWriter, r *http.Request) {
+	world, channel, ok := parseChannel(w, r)
 	if !ok {
-		c.JSON(http.StatusNotFound, gin.H{"error": "World not found"})
 		return
 	}
 
-	channel, ok := parseChannel(c, w)
+	reading, ok := h.store.GetLatest(world, channel)
 	if !ok {
-		return // parseChannel already wrote the 404 response
-	}
-
-	reading, ok := h.store.GetLatest(w, channel)
-	if !ok {
-		c.JSON(http.StatusNotFound, gin.H{"error": "No data yet"})
+		WriteJSON(w, http.StatusNotFound, obj{"error": "No data yet"})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"world":     w,
+	WriteJSON(w, http.StatusOK, obj{
+		"world":     world,
 		"channel":   channel,
 		"latencyMs": reading.LatencyMs,
 		"timestamp": reading.Timestamp,
 	})
 }
 
-// channelAverage → GET /api/v1/:world/:channel/latency/average
-func (h *Handler) channelAverage(c *gin.Context) {
-	w, ok := config.TryGetWorld(c.Param("world"))
-	if !ok {
-		c.JSON(http.StatusNotFound, gin.H{"error": "World not found"})
-		return
-	}
-
-	channel, ok := parseChannel(c, w)
+// channelAverage → GET /api/v1/{world}/{channel}/latency/average
+func (h *Handler) channelAverage(w http.ResponseWriter, r *http.Request) {
+	world, channel, ok := parseChannel(w, r)
 	if !ok {
 		return
 	}
 
-	avg, found, err := h.store.GetAverage(w, channel, time.Hour)
+	avg, count, err := h.store.GetAverage(r.Context(), world, channel, time.Hour)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Query failed"})
+		log.Printf("Average query failed: %v", err)
+		WriteJSON(w, http.StatusInternalServerError, obj{"error": "Query failed"})
 		return
 	}
-	if !found {
-		c.JSON(http.StatusNotFound, gin.H{"error": "No data yet"})
+	if count == 0 {
+		WriteJSON(w, http.StatusNotFound, obj{"error": "No data yet"})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"world":       w,
+	WriteJSON(w, http.StatusOK, obj{
+		"world":       world,
 		"channel":     channel,
-		"averageMs":   avg.AverageMs,
-		"sampleCount": avg.SampleCount,
+		"averageMs":   avg,
+		"sampleCount": count,
 	})
 }
 
-// channelHistory → GET /api/v1/:world/:channel/latency/history
-func (h *Handler) channelHistory(c *gin.Context) {
-	w, ok := config.TryGetWorld(c.Param("world"))
-	if !ok {
-		c.JSON(http.StatusNotFound, gin.H{"error": "World not found"})
-		return
-	}
-
-	channel, ok := parseChannel(c, w)
+// channelHistory → GET /api/v1/{world}/{channel}/latency/history
+func (h *Handler) channelHistory(w http.ResponseWriter, r *http.Request) {
+	world, channel, ok := parseChannel(w, r)
 	if !ok {
 		return
 	}
 
-	points, err := h.store.GetHistory(w, channel, 24*time.Hour)
+	points, err := h.store.GetHistory(r.Context(), world, channel, 24*time.Hour)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Query failed"})
+		log.Printf("History query failed: %v", err)
+		WriteJSON(w, http.StatusInternalServerError, obj{"error": "Query failed"})
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"world": w, "channel": channel, "dataPoints": points})
+	WriteJSON(w, http.StatusOK, obj{"world": world, "channel": channel, "dataPoints": points})
 }
 
-// parseChannel reads and validates the ":channel" path parameter for a world.
-// On any problem it writes a 404 and returns ok=false, so callers can simply
-// return. This keeps the validation in one place.
-func parseChannel(c *gin.Context, w config.World) (int, bool) {
-	channel, err := strconv.Atoi(c.Param("channel"))
-	if err != nil || channel < 1 || channel > config.ChannelCount(w) {
-		c.JSON(http.StatusNotFound, gin.H{"error": "Channel not found"})
-		return 0, false
+// parseWorld reads the {world} path parameter. If it names no known world it
+// writes a 404 and returns ok=false, so callers can simply return.
+func parseWorld(w http.ResponseWriter, r *http.Request) (config.World, bool) {
+	world, ok := config.TryGetWorld(r.PathValue("world"))
+	if !ok {
+		WriteJSON(w, http.StatusNotFound, obj{"error": "World not found"})
 	}
-	return channel, true
+	return world, ok
+}
+
+// parseChannel reads and validates the {world} and {channel} path
+// parameters. On any problem it writes a 404 and returns ok=false.
+func parseChannel(w http.ResponseWriter, r *http.Request) (config.World, int, bool) {
+	world, ok := parseWorld(w, r)
+	if !ok {
+		return "", 0, false
+	}
+	channel, err := strconv.Atoi(r.PathValue("channel"))
+	if err != nil || channel < 1 || channel > config.ChannelCount(world) {
+		WriteJSON(w, http.StatusNotFound, obj{"error": "Channel not found"})
+		return "", 0, false
+	}
+	return world, channel, true
 }

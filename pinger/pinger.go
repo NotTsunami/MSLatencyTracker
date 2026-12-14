@@ -4,8 +4,10 @@ package pinger
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,11 +26,10 @@ const gamePort = "8585"
 //
 // On any failure it returns -1 (the agreed "unreachable" sentinel) so the API
 // can still report that the channel was checked but did not respond.
-func pingOnce(w config.World, channel int, ip string, timeout time.Duration) float64 {
+func pingOnce(ip string, timeout time.Duration) float64 {
 	start := time.Now()
 	conn, err := net.DialTimeout("tcp", net.JoinHostPort(ip, gamePort), timeout)
 	if err != nil {
-		log.Printf("Ping failed for %s ch%d (%s): %v", w, channel, ip, err)
 		return -1.0
 	}
 	elapsed := time.Since(start)
@@ -40,7 +41,7 @@ func pingOnce(w config.World, channel int, ip string, timeout time.Duration) flo
 // pingAllChannels pings every configured channel of every world in parallel,
 // waits for all of them to finish, then records the whole cycle as one batch
 // (a single multi-row INSERT).
-func pingAllChannels(s *store.Store, timeout time.Duration) {
+func pingAllChannels(ctx context.Context, s *store.Store, timeout time.Duration) {
 	// One shared timestamp for the whole cycle, so all readings from this
 	// pass line up on the same x-axis value in charts.
 	timestamp := time.Now().UnixMilli()
@@ -48,11 +49,7 @@ func pingAllChannels(s *store.Store, timeout time.Duration) {
 	// One slot per channel, all in place before any goroutine starts; each
 	// goroutine writes only its own slot, so the WaitGroup is the only
 	// synchronization needed.
-	total := 0
-	for _, w := range config.WorldOrder {
-		total += len(config.Servers[w])
-	}
-	samples := make([]store.LatencySample, 0, total)
+	var samples []store.LatencySample
 	for _, w := range config.WorldOrder {
 		for i := range config.Servers[w] {
 			samples = append(samples, store.LatencySample{World: w, Channel: i + 1, Timestamp: timestamp})
@@ -61,17 +58,39 @@ func pingAllChannels(s *store.Store, timeout time.Duration) {
 
 	var wg sync.WaitGroup
 	for i := range samples {
-		wg.Add(1)
-		go func(sample *store.LatencySample) {
-			defer wg.Done()
+		sample := &samples[i]
+		wg.Go(func() {
 			ip := config.Servers[sample.World][sample.Channel-1]
-			sample.LatencyMs = pingOnce(sample.World, sample.Channel, ip, timeout)
-		}(&samples[i])
+			sample.LatencyMs = pingOnce(ip, timeout)
+		})
 	}
 	wg.Wait()
 
-	s.RecordLatencyBatch(samples)
-	log.Printf("Ping cycle complete. Pinged %d servers.", len(samples))
+	// Bound the insert so a wedged database can't stall the worker forever
+	// and stop all future ping cycles.
+	insertCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	s.RecordLatencyBatch(insertCtx, samples)
+
+	// One summary line per cycle; a line per failed channel would flood the
+	// log whenever a whole world is down.
+	var failed []string
+	for _, sample := range samples {
+		if sample.LatencyMs < 0 {
+			failed = append(failed, fmt.Sprintf("%s/%d", sample.World, sample.Channel))
+		}
+	}
+	switch len(failed) {
+	case 0:
+		log.Printf("Ping cycle complete: %d servers, all reachable.", len(samples))
+		return
+	case len(samples):
+		// Usually our own network or game-wide maintenance, not 130 outages.
+		log.Printf("Ping cycle complete: all %d servers unreachable.", len(samples))
+		return
+	}
+	log.Printf("Ping cycle complete: %d servers, %d unreachable: %s",
+		len(samples), len(failed), strings.Join(failed, " "))
 }
 
 // Start launches the ping worker in the background and returns immediately.
@@ -82,7 +101,7 @@ func Start(ctx context.Context, s *store.Store, interval, timeout time.Duration)
 	go func() {
 		// Run one cycle right away so we have data without waiting a full
 		// interval, then settle into the periodic schedule.
-		pingAllChannels(s, timeout)
+		pingAllChannels(ctx, s, timeout)
 
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
@@ -91,7 +110,7 @@ func Start(ctx context.Context, s *store.Store, interval, timeout time.Duration)
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				pingAllChannels(s, timeout)
+				pingAllChannels(ctx, s, timeout)
 			}
 		}
 	}()

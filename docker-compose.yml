@@ -1,9 +1,18 @@
+# Docker's default json-file log driver never rotates; cap each container at
+# 3 x 10 MB so the access and ping logs can't slowly fill the disk.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   tracker:
     build: .
     container_name: mslatencytracker-go
     restart: unless-stopped
-    # Internal networks only — the API is published through the Cloudflare
+    logging: *logging
+    # No published ports — the API is published through the Cloudflare
     # Tunnel (cloudflared service below), never on the host. To hit it
     # directly during local testing, temporarily add a `ports: ["8080:8080"]`
     # mapping.
@@ -11,18 +20,10 @@ services:
       - "8080"
     env_file:
       - .env
-    environment:
-      # Points at the bundled postgres service over the internal network,
-      # overriding any DATABASE_URL from .env.
-      DATABASE_URL: postgres://${POSTGRES_USER:-mslatency}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-mslatency}?sslmode=disable
-    depends_on:
-      postgres:
-        condition: service_healthy
-    # "default" provides internet access for the pings and carries the
-    # tunnel-to-API traffic; "backend" provides the private path to postgres.
-    networks:
-      - default
-      - backend
+    # The SQLite database lives on this named volume, so history survives
+    # rebuilds and restarts.
+    volumes:
+      - tracker-data:/data
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8080/health"]
       interval: 30s
@@ -38,40 +39,13 @@ services:
     image: cloudflare/cloudflared:latest
     container_name: mslatencytracker-tunnel
     restart: unless-stopped
+    logging: *logging
     command: tunnel run
     environment:
       TUNNEL_TOKEN: ${TUNNEL_TOKEN:?set TUNNEL_TOKEN in .env}
     depends_on:
       tracker:
         condition: service_healthy
-    networks:
-      - default
-
-  postgres:
-    image: postgres:18-alpine
-    container_name: mslatencytracker-db
-    restart: unless-stopped
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-mslatency}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
-      POSTGRES_DB: ${POSTGRES_DB:-mslatency}
-    volumes:
-      - pgdata:/var/lib/postgresql
-    # No published ports, and only on the internal network: postgres is
-    # reachable by the tracker service but never from outside the host.
-    networks:
-      - backend
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-mslatency} -d ${POSTGRES_DB:-mslatency}"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
-
-networks:
-  # internal: true blocks all traffic in or out of this network except
-  # between its own containers.
-  backend:
-    internal: true
 
 volumes:
-  pgdata:
+  tracker-data:

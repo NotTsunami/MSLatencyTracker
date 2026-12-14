@@ -1,12 +1,12 @@
 # MSLatencyTracker-Go
 
-A Go/[Gin](https://gin-gonic.com/) microservice that monitors MapleStory game
+A Go microservice (standard library `net/http`) that monitors MapleStory game
 server latency. Every 5 minutes it probes every configured channel IP in
 parallel by timing a TCP handshake against the game port (8585) — the channel
 servers drop ICMP, and the handshake is exactly one round trip over the same
 path the game client uses. The latest reading per channel is cached in memory,
-and history is persisted to PostgreSQL ([pgx](https://github.com/jackc/pgx))
-for average and time-series queries.
+and history is persisted to a SQLite file ([modernc.org/sqlite](https://pkg.go.dev/modernc.org/sqlite),
+pure Go, no CGO) for average and time-series queries.
 
 ## Architecture
 
@@ -22,13 +22,13 @@ for average and time-series queries.
 │    store     │───────────────>│ map[key]reading   │
 │ (sync.RWMutex│                │ (latest per ch)   │
 │  + SQL)      │   persist      ├───────────────────┤
-│              │───────────────>│ PostgreSQL        │
+│              │───────────────>│ SQLite (WAL)      │
 │              │                │ (24h history)     │
 └──────┬───────┘                └───────────────────┘
        ^
        │ queries
 ┌──────┴───────┐
-│   Gin API    │
+│ net/http API │
 │  /api/v1/... │
 └──────────────┘
 ```
@@ -87,13 +87,13 @@ MSLatencyTracker-Go/
 ├── config/
 │   └── servers.go            # World type + IP configuration + lookup helpers
 ├── db/
-│   └── db.go                 # Postgres connection, migration, cleanup
+│   └── db.go                 # SQLite open/pragmas, migration, cleanup
 ├── store/
 │   └── store.go              # Data access + in-memory latest-value cache
 ├── pinger/
 │   └── pinger.go             # Background ping worker (goroutines + Ticker)
 ├── handlers/
-│   └── latency.go            # Gin route handlers
+│   └── latency.go            # HTTP route handlers
 ├── Dockerfile
 ├── docker-compose.yml
 ├── go.mod / go.sum
@@ -108,11 +108,8 @@ Copy `.env.example` to `.env` and fill in the values:
 
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
-| `POSTGRES_PASSWORD` | Compose only | — | Password for the bundled postgres container |
-| `POSTGRES_USER` | No | `mslatency` | User for the bundled postgres container |
-| `POSTGRES_DB` | No | `mslatency` | Database name in the bundled postgres container |
 | `TUNNEL_TOKEN` | Compose only | — | Cloudflare Tunnel token for the bundled cloudflared container |
-| `DATABASE_URL` | Local dev only | — | PostgreSQL connection string; Docker Compose derives its own from the `POSTGRES_*` values |
+| `DATABASE_PATH` | No | `data/mslatency.db` | SQLite file, created on first run (the Docker image uses `/data/mslatency.db`) |
 | `PORT` | No | `8080` | HTTP server port |
 | `PING_INTERVAL_MS` | No | `300000` | Ping interval in milliseconds (5 min) |
 | `PING_TIMEOUT_S` | No | `5` | Per-ping timeout in seconds |
@@ -123,18 +120,11 @@ Copy `.env.example` to `.env` and fill in the values:
 
 ### Prerequisites
 
-- Go 1.26+
-- PostgreSQL (local or remote)
+- Go 1.27+ (no database server or C compiler needed)
 
 ### Run
 
 ```bash
-# Download dependencies
-go mod download
-
-# Create .env from the template and set DATABASE_URL
-cp .env.example .env
-
 # Run directly (no build step needed)
 go run .
 
@@ -143,9 +133,11 @@ go build -o mslatencytracker .
 ./mslatencytracker
 ```
 
-The server starts on `http://localhost:8080`. The schema is created
-automatically on startup (`CREATE TABLE IF NOT EXISTS`), so there is no
-separate migration command.
+No configuration is needed: the server starts on `http://localhost:8080` and
+creates `data/mslatency.db` with its schema on first run. To override a
+default, set the variable in your shell (`.env` is only read by Docker
+Compose), e.g. `PORT=9090 go run .` or, in PowerShell,
+`$env:PORT=9090; go run .`.
 
 ```bash
 curl http://localhost:8080/health
@@ -154,19 +146,18 @@ curl http://localhost:8080/api/v1/worlds
 
 ## Deployment
 
-Docker Compose runs three containers — the tracker, a bundled PostgreSQL, and
-a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
+Docker Compose runs two containers — the tracker (with its SQLite file on a
+named volume) and a [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
 (`cloudflared`) that publishes the API without exposing the host:
 
 ```
-internet ──https──▶ Cloudflare edge ──tunnel──▶ cloudflared ──http──▶ tracker ──▶ postgres
-                                                 (container)          (:8080)     (internal)
+internet ──https──▶ Cloudflare edge ──tunnel──▶ cloudflared ──http──▶ tracker
+                                                 (container)          (:8080)
 ```
 
-Neither the tracker nor postgres publishes any host port. `cloudflared` makes
-an **outbound-only** connection to Cloudflare, so there is no router
-port-forwarding and your origin IP never appears in DNS. Postgres additionally
-sits on an `internal: true` network reachable only by the tracker.
+The tracker publishes no host port. `cloudflared` makes an **outbound-only**
+connection to Cloudflare, so there is no router port-forwarding and your
+origin IP never appears in DNS.
 
 ### 1. Create the tunnel
 
@@ -188,7 +179,7 @@ Cloudflare auto-creates the DNS record pointing at the tunnel.
 ### 2. Configure and start
 
 ```bash
-cp .env.example .env   # set POSTGRES_PASSWORD and TUNNEL_TOKEN
+cp .env.example .env   # set TUNNEL_TOKEN
 docker compose up -d --build
 docker compose logs -f cloudflared   # look for "Registered tunnel connection"
 ```
@@ -205,10 +196,10 @@ dig +short latency.example.com   # Cloudflare anycast IPs — never your home IP
 > `ports: ["8080:8080"]` mapping to the `tracker` service, or run the app
 > directly with `go run .` (see Local Development).
 
-Data persists across restarts in the `pgdata` named volume. The service shuts
+Data persists across restarts in the `tracker-data` named volume. The service shuts
 down gracefully on `SIGINT`/`SIGTERM`: the ping and cleanup workers stop, and
 in-flight HTTP requests get a 10-second grace period.
 
 Because the app sits behind Cloudflare, it reads the real client IP from the
-`CF-Connecting-IP` header (Gin's `TrustedPlatform`) and otherwise trusts no
-proxy headers.
+`CF-Connecting-IP` header for its access log and otherwise trusts no proxy
+headers.

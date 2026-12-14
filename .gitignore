@@ -23,3 +23,6 @@ go.work.sum
 
 # env file
 .env
+
+# Local SQLite database (DATABASE_PATH default)
+data/
